@@ -9,9 +9,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 BAG_DIR="$PROJECT_DIR/rosbags/${MODE}_$(date +%Y%m%d_%H%M%S)"
 
+export ROS_DOMAIN_ID=42
+export ROS_LOCALHOST_ONLY=1
 source /opt/ros/humble/setup.bash
-if [ -f "/home/rahman/autodrive_ws/install/setup.bash" ]; then
-    source /home/rahman/autodrive_ws/install/setup.bash
+if [ -f "$HOME/autodrive_ws/install/setup.bash" ]; then
+    source "$HOME/autodrive_ws/install/setup.bash"
 fi
 
 echo "=========================================="

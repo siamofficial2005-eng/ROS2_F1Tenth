@@ -45,10 +45,14 @@ def _strip_duplicate_end(pts: np.ndarray) -> np.ndarray:
 
 
 class RahmanLapController(Node):
-    def __init__(self, mode: str = 'stability', target_laps: int = 1):
-        super().__init__('rahman_lap_controller')
+    def __init__(self, mode: str = 'stability', target_laps: int = 1, vehicle: str = 'f1tenth_1'):
+        super().__init__(f'rahman_lap_controller_{vehicle}')
         self.mode = mode
         self.target_laps = target_laps
+        self.vehicle = vehicle
+        self.other_vehicle = 'f1tenth_2' if vehicle == 'f1tenth_1' else 'f1tenth_1'
+        self.other_x = None
+        self.other_y = None
         self.done = False
         self.stopping_until = None
 
@@ -71,14 +75,14 @@ class RahmanLapController(Node):
             self.kp = 0.020
             self.ki = 0.006
             self.kd = 0.0
-        else:  # stability (first test: short look-ahead 0.55-0.88 m, speed 0.45-0.76 m/s)
-            self.base_speed = 0.76      # speed ceiling [m/s] (keeps peak <= 0.80 m/s)
-            self.min_speed = 0.45       # speed floor   [m/s]
-            self.lookahead_min = 0.55   # [m]
-            self.lookahead_max = 0.88   # [m]
-            self.max_throttle = 0.028
-            self.ff_gain = 0.009
-            self.kp = 0.018
+        else:  # stability (higher-speed 10-lap target: 1.30-2.35 m/s with wall-clearance guard)
+            self.base_speed = 2.35      # speed ceiling [m/s]
+            self.min_speed = 1.30       # speed floor   [m/s]
+            self.lookahead_min = 0.80   # [m]
+            self.lookahead_max = 1.45   # [m]
+            self.max_throttle = 0.068
+            self.ff_gain = 0.010
+            self.kp = 0.022
             self.ki = 0.006
             self.kd = 0.0
 
@@ -128,8 +132,8 @@ class RahmanLapController(Node):
         self.lap_times = []
 
         # Publishers
-        self.steer_pub = self.create_publisher(Float32, '/autodrive/f1tenth_1/steering_command', 10)
-        self.throttle_pub = self.create_publisher(Float32, '/autodrive/f1tenth_1/throttle_command', 10)
+        self.steer_pub = self.create_publisher(Float32, f'/autodrive/{self.vehicle}/steering_command', 10)
+        self.throttle_pub = self.create_publisher(Float32, f'/autodrive/{self.vehicle}/throttle_command', 10)
         self.path_pub = None
 
         # Subscribe to latched /planned_path from path_player.py
@@ -141,9 +145,10 @@ class RahmanLapController(Node):
         self.create_subscription(Path, '/planned_path', self._path_cb, latched_qos)
 
         # Vehicle sensor subscribers
-        self.create_subscription(Point, '/autodrive/f1tenth_1/ips', self._ips_cb, 10)
-        self.create_subscription(Imu, '/autodrive/f1tenth_1/imu', self._imu_cb, 10)
-        self.create_subscription(LaserScan, '/autodrive/f1tenth_1/lidar', self._lidar_cb, 10)
+        self.create_subscription(Point, f'/autodrive/{self.vehicle}/ips', self._ips_cb, 10)
+        self.create_subscription(Imu, f'/autodrive/{self.vehicle}/imu', self._imu_cb, 10)
+        self.create_subscription(LaserScan, f'/autodrive/{self.vehicle}/lidar', self._lidar_cb, 10)
+        self.create_subscription(Point, f'/autodrive/{self.other_vehicle}/ips', self._other_ips_cb, 10)
 
         self.timer = self.create_timer(0.02, self._control_loop)
         self.get_logger().info(
@@ -247,6 +252,10 @@ class RahmanLapController(Node):
                 self.last_check_pos = (msg.x, msg.y)
                 self.last_check_time = now
                 self.lap_start_time = now
+
+    def _other_ips_cb(self, msg: Point):
+        self.other_x = msg.x
+        self.other_y = msg.y
 
     def _imu_cb(self, msg: Imu):
         self.yaw = quat_to_yaw(
@@ -431,7 +440,7 @@ class RahmanLapController(Node):
                 self.last_check_time = now
                 self.last_check_pos = (self.x, self.y)
                 return
-        if self.front_min < 0.18:
+        if self.front_min < 0.24:
             self.reverse_steer = -0.6 if self.left_min > self.right_min else 0.6
             self.reverse_until = now + 0.55
             self.last_check_time = self.reverse_until
@@ -461,7 +470,7 @@ class RahmanLapController(Node):
                     - 1.4 * self.speed_pred
                     - (0.6 * abs(self.last_steer_cmd) if self.speed_pred > 0.05 else 0.0)
                 )
-                self.speed_pred = float(np.clip(self.speed_pred + acc_pred * dt, 0.0, 2.0))
+                self.speed_pred = float(np.clip(self.speed_pred + acc_pred * dt, 0.0, self.base_speed))
             omega_kin = (self.speed_pred / self.wheelbase) * math.tan(self.last_steer_cmd * self.max_steer)
             new_yaw = self.yaw_pred + omega_kin * dt
             diff = math.atan2(math.sin(new_yaw - self.yaw), math.cos(new_yaw - self.yaw))
@@ -488,26 +497,46 @@ class RahmanLapController(Node):
         local_x = math.cos(-pyaw) * dx - math.sin(-pyaw) * dy
         local_y = math.sin(-pyaw) * dx + math.cos(-pyaw) * dy
 
-        ld_sq = max(local_x * local_x + local_y * local_y, 1e-4)
-        curvature = 2.0 * local_y / ld_sq
-        steer_angle = math.atan(self.wheelbase * curvature)
-        steer_norm = steer_angle / self.max_steer
+        if local_x <= 0.0:
+            steer_norm = math.copysign(1.0, local_y)
+            curvature = 2.0 * local_y / max(local_x * local_x + local_y * local_y, 1e-4)
+        else:
+            ld_sq = max(local_x * local_x + local_y * local_y, 1e-4)
+            curvature = 2.0 * local_y / ld_sq
+            steer_angle = math.atan(self.wheelbase * curvature)
+            steer_norm = steer_angle / self.max_steer
 
-        # Gentle LiDAR wall-clearance guard so sensor lag never clips a wall
-        if self.left_min < 0.28:
-            steer_norm -= 0.45 * (0.28 - self.left_min) / 0.28
-        if self.right_min < 0.28:
-            steer_norm += 0.45 * (0.28 - self.right_min) / 0.28
+        # LiDAR wall-clearance guard to keep margin from track borders
+        if self.left_min < 0.42:
+            steer_norm -= 0.85 * (0.42 - self.left_min) / 0.42
+        if self.right_min < 0.42:
+            steer_norm += 0.85 * (0.42 - self.right_min) / 0.42
 
         # Curvature-preview and front-clearance-aware target speed
         preview_curv = self._preview_curvature()
         eff_curv = max(abs(curvature), preview_curv)
         target_speed = float(np.clip(
-            self.base_speed / (1.0 + 1.15 * eff_curv),
+            self.base_speed / (1.0 + 1.50 * eff_curv),
             self.min_speed, self.base_speed
         ))
-        if self.front_min < 0.65:
-            target_speed = min(target_speed, max(0.30, 1.0 * (self.front_min - 0.20)))
+        if self.front_min < 0.90:
+            target_speed = min(target_speed, max(0.25, 0.9 * (self.front_min - 0.22)))
+
+        # Inter-car collision avoidance (yield & steer around the other car if ahead)
+        if self.other_x is not None and self.other_y is not None:
+            odx = self.other_x - px
+            ody = self.other_y - py
+            o_fwd = math.cos(-pyaw) * odx - math.sin(-pyaw) * ody
+            o_lat = math.sin(-pyaw) * odx + math.cos(-pyaw) * ody
+            o_dist = math.hypot(odx, ody)
+            if 0.0 < o_fwd < 1.35 and abs(o_lat) < 0.65:
+                if o_dist < 0.65:
+                    target_speed = 0.0
+                else:
+                    target_speed = min(target_speed, max(0.25, 0.85 * (o_dist - 0.55)))
+                # Gentle lateral bias away from the other car if wall clearance permits
+                if abs(o_lat) < 0.45:
+                    steer_norm += -0.35 if o_lat >= 0.0 else 0.35
 
         # PI speed control (m/s -> normalized throttle) calibrated to K_a ~ 81 m/s^2
         err = target_speed - self.speed_pred
@@ -518,7 +547,7 @@ class RahmanLapController(Node):
         ff = self.ff_gain * target_speed
         throttle = ff + self.kp * err + self.ki * self.integral_err + self.kd * deriv
         min_throttle = -0.012 if (self.speed_pred > target_speed + 0.06 and self.speed > 0.40) else 0.0
-        eff_max_throttle = 0.042 if abs(self.speed) < 0.08 else self.max_throttle
+        eff_max_throttle = self.max_throttle
 
         self._publish_cmd(steer_norm, throttle, min_throttle=min_throttle, max_throttle=eff_max_throttle)
 
@@ -526,8 +555,9 @@ class RahmanLapController(Node):
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'stability'
     laps = int(sys.argv[2]) if len(sys.argv) > 2 else (1 if mode == 'stability' else 3)
+    vehicle = sys.argv[3] if len(sys.argv) > 3 else 'f1tenth_1'
     rclpy.init()
-    node = RahmanLapController(mode=mode, target_laps=laps)
+    node = RahmanLapController(mode=mode, target_laps=laps, vehicle=vehicle)
     try:
         while rclpy.ok() and not node.done:
             rclpy.spin_once(node, timeout_sec=0.05)
