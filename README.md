@@ -1,5 +1,5 @@
 # Autonomous Racing Final Project — Track 4
-**Student:** Rahman Muhammad Masiur  
+**Student:** sarker md siam  
 **Simulator:** AutoDRIVE Simulator (F1TENTH, `Track4_Sim`) + ROS 2 Humble  
 
 ## Repository Structure
